@@ -15,7 +15,10 @@ Three rules:
 from typing import Dict, List, Optional, Tuple
 from uuid import UUID
 
-from src.dedup.config import CROSS_SOURCE_PAIRS, INTERNAL_DEDUP_SOURCES, SOURCE_SUPERSEDED, get_priority
+from src.dedup.config import (
+    CROSS_SOURCE_PAIRS, INTERNAL_DEDUP_SOURCES, MANUAL_DISTINCT, MANUAL_SUPPRESS,
+    SOURCE_SUPERSEDED, get_priority,
+)
 
 
 def find_superseded_transactions(
@@ -205,6 +208,120 @@ def suppress_declined(conn, dry_run: bool = False) -> int:
     return len(ids)
 
 
+def suppress_bankivity_pending(conn, dry_run: bool = False, window_days: int = 7) -> int:
+    """Suppress Bankivity (Salt Edge) pending card authorisations.
+
+    Salt Edge records a card payment twice for First Direct: once as a
+    pending auth and again when it settles a few days later (new Salt Edge
+    id). Pending rows look like 'The Wine Society Stevenage GB' / 'MERROW SF
+    CONNECT GUILDFORD GUIGB' (GB suffix) or 'INTL CARD 31444682 ZBAG ...'
+    (settles as "INT'L 2003908613 ZBAG ...").
+    Each pending row is paired 1:1 with the earliest unclaimed active row in
+    the same account with the same amount, posted 0..window_days later, from
+    any source. Paired pending rows are suppressed; unpaired ones are kept.
+
+    Returns count of transactions suppressed.
+    """
+    cur = conn.cursor()
+    cur.execute("""
+        SELECT p.id, p.institution, p.account_ref, p.amount, p.posted_at
+        FROM active_transaction p
+        WHERE p.source = 'first_direct_bankivity'
+          -- Current account only: on the Visa feed every row ends 'GB'
+          AND p.account_ref = 'fd_5682'
+          AND (p.raw_merchant ~ 'GB$' OR p.raw_merchant ~ '^INTL CARD ')
+        ORDER BY p.posted_at, p.id
+    """)
+    pending = cur.fetchall()
+    claimed: set = set()
+    ids = []
+    for pid, inst, acct, amount, posted in pending:
+        cur.execute("""
+            SELECT t.id FROM active_transaction t
+            WHERE t.institution = %s AND t.account_ref = %s
+              AND t.amount = %s
+              AND t.posted_at BETWEEN %s AND %s::date + %s
+              AND t.id <> %s
+              AND NOT (t.source = 'first_direct_bankivity'
+                       AND (t.raw_merchant ~ 'GB$' OR t.raw_merchant ~ '^INTL CARD '))
+            ORDER BY t.posted_at, t.id
+        """, (inst, acct, amount, posted, posted, window_days, pid))
+        twin = next((r[0] for r in cur.fetchall() if r[0] not in claimed), None)
+        if twin:
+            claimed.add(twin)
+            ids.append(pid)
+
+    if not ids or dry_run:
+        return len(ids)
+
+    cur.execute("""
+        UPDATE dedup_group_member SET is_preferred = false
+        WHERE raw_transaction_id = ANY(%s::uuid[]) AND is_preferred = true
+    """, ([str(i) for i in ids],))
+    cur.execute("""
+        SELECT raw_transaction_id FROM dedup_group_member
+        WHERE raw_transaction_id = ANY(%s::uuid[])
+    """, ([str(i) for i in ids],))
+    already_grouped = {row[0] for row in cur.fetchall()}
+    new_ids = [str(i) for i in ids if i not in already_grouped]
+    if new_ids:
+        cur.execute("""
+            WITH new_groups AS (
+                INSERT INTO dedup_group (canonical_id, match_rule, confidence)
+                SELECT id, 'bankivity_pending', 0.9
+                FROM raw_transaction
+                WHERE id = ANY(%(ids)s::uuid[])
+                RETURNING id AS group_id, canonical_id AS txn_id
+            )
+            INSERT INTO dedup_group_member (dedup_group_id, raw_transaction_id, is_preferred)
+            SELECT group_id, txn_id, false
+            FROM new_groups
+        """, {"ids": new_ids})
+    conn.commit()
+    return len(ids)
+
+
+def suppress_manual(conn, dry_run: bool = False) -> int:
+    """Suppress rows listed in MANUAL_SUPPRESS (statement-verified)."""
+    if not MANUAL_SUPPRESS:
+        return 0
+    cur = conn.cursor()
+    cur.execute("""
+        SELECT rt.id FROM raw_transaction rt
+        WHERE rt.id = ANY(%s::uuid[])
+          AND NOT EXISTS (
+              SELECT 1 FROM dedup_group_member dgm
+              WHERE dgm.raw_transaction_id = rt.id AND NOT dgm.is_preferred
+          )
+    """, (list(MANUAL_SUPPRESS),))
+    ids = [str(r[0]) for r in cur.fetchall()]
+    if not ids or dry_run:
+        return len(ids)
+    cur.execute("""
+        UPDATE dedup_group_member SET is_preferred = false
+        WHERE raw_transaction_id = ANY(%s::uuid[]) AND is_preferred = true
+    """, (ids,))
+    cur.execute("""
+        SELECT raw_transaction_id::text FROM dedup_group_member
+        WHERE raw_transaction_id = ANY(%s::uuid[])
+    """, (ids,))
+    grouped = {r[0] for r in cur.fetchall()}
+    new_ids = [i for i in ids if i not in grouped]
+    if new_ids:
+        cur.execute("""
+            WITH new_groups AS (
+                INSERT INTO dedup_group (canonical_id, match_rule, confidence)
+                SELECT id, 'manual', 1.0 FROM raw_transaction
+                WHERE id = ANY(%(ids)s::uuid[])
+                RETURNING id AS group_id, canonical_id AS txn_id
+            )
+            INSERT INTO dedup_group_member (dedup_group_id, raw_transaction_id, is_preferred)
+            SELECT group_id, txn_id, false FROM new_groups
+        """, {"ids": new_ids})
+    conn.commit()
+    return len(ids)
+
+
 def resolve_account_ref(
     conn, institution: str, account_ref: str
 ) -> str:
@@ -320,6 +437,7 @@ def find_internal_duplicates(
             AND a.source = b.source
             AND a.id < b.id
         WHERE a.source = %(source)s
+          AND NOT (a.id::text = ANY(%(distinct)s) AND b.id::text = ANY(%(distinct)s))
           AND NOT EXISTS (
               SELECT 1 FROM dedup_group_member dgm
               WHERE dgm.raw_transaction_id = a.id AND NOT dgm.is_preferred
@@ -330,7 +448,7 @@ def find_internal_duplicates(
           )
           {where_extra}
         ORDER BY a.posted_at, a.amount
-    """, {"source": source, "inst": institution} if institution else {"source": source})
+    """, {"source": source, "inst": institution, "distinct": list(MANUAL_DISTINCT)})
 
     return cur.fetchall()  # (uuid, uuid) tuples
 
@@ -475,6 +593,8 @@ def find_duplicates(
     stats = {
         "source_superseded": 0,
         "declined": 0,
+        "manual": 0,
+        "bankivity_pending": 0,
         "cross_source_groups": 0,
         "cross_source_extended": 0,
         "ibank_internal_groups": 0,
@@ -507,6 +627,18 @@ def find_duplicates(
     if declined:
         print(f"  Declined transactions: suppressed {declined}")
         stats["declined"] = declined
+
+    # Rule 0c: Manual suppressions (statement-verified)
+    manual = suppress_manual(conn, dry_run=dry_run)
+    if manual:
+        print(f"  Manual suppressions: {manual}")
+        stats["manual"] = manual
+
+    # Rule 0d: Bankivity pending card auths with a settled twin
+    pend = suppress_bankivity_pending(conn, dry_run=dry_run)
+    if pend:
+        print(f"  Bankivity pending auths: suppressed {pend}")
+        stats["bankivity_pending"] = pend
 
     print()
 

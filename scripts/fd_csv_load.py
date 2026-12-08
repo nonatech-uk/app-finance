@@ -71,6 +71,7 @@ def parse_fd_csv(filepath: str) -> Tuple[List[dict], str, Optional[str]]:
         fmt = detect_format(headers)
 
         txns = []
+        occurrences: Dict[Tuple[str, str, str], int] = {}
         for row in reader:
             if not row or len(row) < 3:
                 continue
@@ -99,8 +100,15 @@ def parse_fd_csv(filepath: str) -> Tuple[List[dict], str, Optional[str]]:
                 else:
                     transaction_ref = make_hash_ref(date_str, amount_str, description)
             else:
-                # Format A: no reference, use hash
+                # Format A: no reference, use hash. Genuine repeats (same day,
+                # amount and description) get an occurrence suffix; the first
+                # keeps the bare hash so earlier imports stay idempotent.
+                key = (date_str, amount_str, description)
+                n = occurrences.get(key, 0) + 1
+                occurrences[key] = n
                 transaction_ref = make_hash_ref(date_str, amount_str, description)
+                if n > 1:
+                    transaction_ref = f"{transaction_ref}_{n}"
 
             raw_data = {
                 "date": date_str,
