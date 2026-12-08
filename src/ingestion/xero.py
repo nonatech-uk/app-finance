@@ -358,6 +358,37 @@ def update_bank_transaction(access_token: str, bank_transaction: dict) -> reques
     )
 
 
+def get_open_sales_invoices(access_token: str) -> list[dict]:
+    """Approved sales invoices with money still due (anticipated income)."""
+    invoices = []
+    page = 1
+    while True:
+        resp = _api_get(f"{XERO_API_BASE}/Invoices", access_token, params={
+            "page": page,
+            "where": 'Type=="ACCREC" AND Status=="AUTHORISED" AND AmountDue>0',
+        })
+        batch = resp.json().get("Invoices", [])
+        if not batch:
+            break
+        invoices.extend(batch)
+        page += 1
+    return invoices
+
+
+def create_invoice_payment(access_token: str, invoice_id: str, bank_account_id: str,
+                           date: str, amount: float, reference: str = "") -> dict:
+    """Record money received into a bank account against a sales invoice."""
+    resp = _api_put(f"{XERO_API_BASE}/Payments", access_token, {"Payments": [{
+        "Invoice": {"InvoiceID": invoice_id},
+        "Account": {"AccountID": bank_account_id},
+        "Date": date,
+        "Amount": round(amount, 2),
+        "Reference": reference[:255],
+    }]})
+    body = resp.json() if resp.content else {}
+    return (body.get("Payments") or body.get("Elements") or [body])[0]
+
+
 def get_payments(access_token: str, bank_account_id: str | None = None) -> list[dict]:
     """Fetch non-deleted invoice/bill payments, optionally only those into one bank account."""
     all_payments = []

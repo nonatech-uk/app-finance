@@ -25,7 +25,8 @@ import psycopg2
 from config.settings import settings
 from src.ingestion.xero import (
     authenticate, build_bank_transaction, create_bank_transactions,
-    get_bank_transactions, get_payments, get_tracking_options,
+    create_invoice_payment, get_bank_transactions, get_open_sales_invoices,
+    get_payments, get_tracking_options,
     update_bank_transaction, AuthRequiredError,
 )
 
@@ -196,6 +197,21 @@ def match_existing(existing: list[dict], used: set[str], posted: date,
     return best
 
 
+def match_open_invoice(invoices: list[dict], used: set[str], posted: date,
+                       amount: float, window: int) -> dict | None:
+    """Oldest open sales invoice whose amount due equals this receipt and that was
+    raised no later than `window` days after it."""
+    amount = round(amount, 2)
+    candidates = [
+        inv for inv in invoices
+        if inv["InvoiceID"] not in used
+        and round(float(inv.get("AmountDue", 0)), 2) == amount
+        and (_parse_xero_date(inv.get("Date", "")) - posted).days <= window
+    ]
+    candidates.sort(key=lambda inv: _parse_xero_date(inv.get("Date", "")))
+    return candidates[0] if candidates else None
+
+
 def sync_to_xero(headless: bool = False, since: date | None = None, dry_run: bool = False) -> dict:
     """Main sync entry point: push new transactions, then bring client tracking up to date.
 
@@ -224,6 +240,7 @@ def sync_to_xero(headless: bool = False, since: date | None = None, dry_run: boo
         result = _push_unsynced(conn, access_token, bank_account_id, since, dry_run,
                                 client_category, client_options)
         result.setdefault("held", 0)
+        result.setdefault("invoice_payments", 0)
         result["tracked"] = 0
         if client_category:
             tracked, errs = apply_client_tracking(conn, access_token, bank_account_id,
@@ -363,6 +380,15 @@ def _push_unsynced(conn, access_token: str, bank_account_id: str, since: date | 
     window = settings.xero_dedup_window_days
     used: set[str] = set()
 
+    # Money arriving for an approved sales invoice (anticipated income) is
+    # recorded as a payment against that invoice, not as new income
+    open_invoices = get_open_sales_invoices(access_token)
+    if open_invoices:
+        print(f"  Found {len(open_invoices)} open sales invoices awaiting payment.")
+    used_invoices: set[str] = set()
+    paid_invoices = 0
+    errors: list[str] = []
+
     xero_txns = []
     txn_map = {}  # index in xero_txns -> our transaction row
     matched = 0
@@ -382,6 +408,28 @@ def _push_unsynced(conn, access_token: str, bank_account_id: str, since: date | 
                 record_sync(conn, txn["id"], f"matched-existing-{xero_id}")
             matched += 1
             continue
+
+        if txn_type == "RECEIVE":
+            inv = match_open_invoice(open_invoices, used_invoices, txn["posted_at"], amount, window)
+            if inv:
+                used_invoices.add(inv["InvoiceID"])
+                label = (f"{inv.get('InvoiceNumber', '?')} "
+                         f"{(inv.get('Contact') or {}).get('Name', '?')}")
+                if dry_run:
+                    print(f"    [DRY RUN] {txn['posted_at']} {amount:.2f} would pay invoice {label}")
+                    paid_invoices += 1
+                    continue
+                pay = create_invoice_payment(access_token, inv["InvoiceID"], bank_account_id,
+                                             txn["posted_at"].isoformat(), amount, merchant)
+                if pay.get("PaymentID") and not pay.get("ValidationErrors"):
+                    record_sync(conn, txn["id"], f"invoice-payment-{pay['PaymentID']}")
+                    conn.commit()
+                    print(f"  {txn['posted_at']} {amount:.2f} recorded as payment of invoice {label}")
+                    paid_invoices += 1
+                else:
+                    msg = "; ".join(e.get("Message", "") for e in pay.get("ValidationErrors", []))
+                    errors.append(f"{txn['posted_at']} {merchant}: payment of {label} failed: {msg or pay}")
+                continue
 
         client_option, problem = resolve_client(txn["client_tags"], client_options)
         if problem:
@@ -414,8 +462,8 @@ def _push_unsynced(conn, access_token: str, bank_account_id: str, since: date | 
 
     if not xero_txns:
         print("  All transactions matched existing Xero entries. Nothing to push.")
-        return {"pushed": 0, "skipped": matched + len(skipped_zero), "failed": 0,
-                "held": held, "errors": []}
+        return {"pushed": 0, "skipped": matched + len(skipped_zero), "failed": len(errors),
+                "held": held, "invoice_payments": paid_invoices, "errors": errors}
 
     if dry_run:
         print(f"\n  [DRY RUN] Would push {len(xero_txns)} transactions:")
@@ -425,12 +473,11 @@ def _push_unsynced(conn, access_token: str, bank_account_id: str, since: date | 
             print(f"    {xt['Date']}  {xt['Type']:7s}  {li['LineAmount']:>10.2f}  "
                   f"{xt['Contact']['Name'][:30]:<30s}  → {li['AccountCode']}{client}")
         return {"pushed": 0, "skipped": len(xero_txns) + matched, "failed": 0,
-                "held": held, "errors": []}
+                "held": held, "invoice_payments": paid_invoices, "errors": errors}
 
     # Push in batches
     pushed = 0
-    failed = 0
-    errors = []
+    failed = len(errors)
 
     for batch_start in range(0, len(xero_txns), BATCH_SIZE):
         batch = xero_txns[batch_start:batch_start + BATCH_SIZE]
@@ -468,7 +515,8 @@ def _push_unsynced(conn, access_token: str, bank_account_id: str, since: date | 
         for err in errors:
             print(f"    {err}")
 
-    return {"pushed": pushed, "skipped": 0, "failed": failed, "held": held, "errors": errors}
+    return {"pushed": pushed, "skipped": 0, "failed": failed, "held": held,
+            "invoice_payments": paid_invoices, "errors": errors}
 
 
 def main():
@@ -484,7 +532,8 @@ def main():
     try:
         result = sync_to_xero(headless=args.headless, since=since, dry_run=args.dry_run)
         print(f"\nResult: pushed={result['pushed']}, failed={result['failed']}, "
-              f"held={result.get('held', 0)}, tracking updated={result.get('tracked', 0)}")
+              f"held={result.get('held', 0)}, invoice payments={result.get('invoice_payments', 0)}, "
+              f"tracking updated={result.get('tracked', 0)}")
         for err in result.get("errors", []):
             print(f"  {err}")
     except AuthRequiredError as e:

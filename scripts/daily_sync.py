@@ -375,6 +375,7 @@ def main():
         from src.ingestion.xero import AuthRequiredError as XeroAuthRequired
         result = sync_to_xero(headless=True)
         print(f"  Result: {result['pushed']} pushed, {result['failed']} failed, "
+              f"{result.get('invoice_payments', 0)} paid open invoices, "
               f"{result.get('held', 0)} held back, {result.get('tracked', 0)} client tracking updates")
         for err in result.get("errors", []):
             print(f"    {err}")
