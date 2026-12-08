@@ -20,7 +20,7 @@ cd ui && npm run dev   # runs on :5173, proxies /api -> :8000
 ```
 
 **DB**: PostgreSQL on `192.168.128.9:5432/finance` (credentials in `config/.env`)
-**GitHub**: `git@github.com:nonatech-uk/finance.git`
+**GitHub**: `git@github.com:nonatech-uk/app-finance.git`
 **Owner**: Stuart Bevan
 
 ---
@@ -265,7 +265,7 @@ finance/
 - **Wise API token**: `.wise` file (gitignored)
 - **Monzo OAuth tokens**: `tokens.json` (gitignored)
 - **Monzo client ID**: `oauth2client_0000B3VKN1klMnFavWSOCw` (in monzo.py)
-- **GitHub**: `git@github.com:nonatech-uk/finance.git`
+- **GitHub**: `git@github.com:nonatech-uk/app-finance.git`
 
 ---
 
