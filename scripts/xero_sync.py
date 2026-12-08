@@ -258,6 +258,10 @@ def apply_client_tracking(conn, access_token: str, bank_account_id: str,
     errors: list[str] = []
     for xero_ref, tags in cur.fetchall():
         xero_id = xero_ref.removeprefix("matched-existing-")
+        if len({t.lower() for t in tags}) > 1:
+            # Cost split across clients: the Xero entry is split into per-client
+            # lines by hand, so leave its tracking alone
+            continue
         option, problem = resolve_client(tags, client_options)
         if problem:
             errors.append(f"tracking for {xero_id}: {problem}")
