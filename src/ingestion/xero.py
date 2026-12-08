@@ -295,19 +295,26 @@ def build_bank_transaction(
     account_code: str,
     reference: str,
     description: str = "",
+    tracking: list[dict] | None = None,
 ) -> dict:
-    """Build a Xero BankTransaction dict from our fields."""
+    """Build a Xero BankTransaction dict from our fields.
+
+    tracking: optional line-item tracking, e.g. [{"Name": "Client", "Option": "Scott Logic"}].
+    """
+    line = {
+        "Description": description or merchant or "Transaction",
+        "AccountCode": account_code,
+        "LineAmount": round(amount, 2),
+        "TaxType": "NONE",
+    }
+    if tracking:
+        line["Tracking"] = tracking
     return {
         "Type": txn_type,
         "Contact": {"Name": merchant or "Unknown"},
         "BankAccount": {"AccountID": bank_account_id},
         "Date": date,
-        "LineItems": [{
-            "Description": description or merchant or "Transaction",
-            "AccountCode": account_code,
-            "LineAmount": round(amount, 2),
-            "TaxType": "NONE",
-        }],
+        "LineItems": [line],
         "Reference": reference,
         "Status": "AUTHORISED",
     }
@@ -330,6 +337,25 @@ def get_bank_transactions(access_token: str, bank_account_id: str | None = None)
         all_txns.extend(batch)
         page += 1
     return all_txns
+
+
+def get_tracking_options(access_token: str, category_name: str) -> tuple[str, list[str]]:
+    """Return (exact category name, active option names) for a tracking category, or ("", [])."""
+    resp = _api_get(f"{XERO_API_BASE}/TrackingCategories", access_token)
+    for cat in resp.json().get("TrackingCategories", []):
+        if cat.get("Name", "").lower() == category_name.lower():
+            return cat["Name"], [o["Name"] for o in cat.get("Options", [])
+                                 if o.get("Status", "ACTIVE") == "ACTIVE"]
+    return "", []
+
+
+def update_bank_transaction(access_token: str, bank_transaction: dict) -> requests.Response:
+    """Update one bank transaction (must include BankTransactionID and full LineItems)."""
+    return _api_post(
+        f"{XERO_API_BASE}/BankTransactions/{bank_transaction['BankTransactionID']}",
+        access_token,
+        {"BankTransactions": [bank_transaction]},
+    )
 
 
 def get_payments(access_token: str, bank_account_id: str | None = None) -> list[dict]:

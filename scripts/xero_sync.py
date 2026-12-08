@@ -25,7 +25,8 @@ import psycopg2
 from config.settings import settings
 from src.ingestion.xero import (
     authenticate, build_bank_transaction, create_bank_transactions,
-    get_bank_transactions, get_payments, AuthRequiredError,
+    get_bank_transactions, get_payments, get_tracking_options,
+    update_bank_transaction, AuthRequiredError,
 )
 
 BATCH_SIZE = 50
@@ -52,7 +53,9 @@ def fetch_unsynced_transactions(conn, since: date | None = None) -> list[dict]:
             ct.cleaned_merchant,
             COALESCE(cm_override.display_name, cm_override.name,
                      cm.display_name, cm.name) AS merchant_name,
-            COALESCE(tcat.full_path, cat_override.full_path, cat.full_path) AS category_path
+            COALESCE(tcat.full_path, cat_override.full_path, cat.full_path) AS category_path,
+            (SELECT array_agg(tt.tag ORDER BY tt.tag) FROM transaction_tag tt
+              WHERE tt.raw_transaction_id = rt.id AND tt.tag ILIKE 'client:%%') AS client_tags
         FROM active_transaction rt
         JOIN account a
             ON a.institution = rt.institution AND a.account_ref = rt.account_ref
@@ -120,6 +123,36 @@ def record_sync(conn, raw_transaction_id: str, xero_transaction_id: str):
     """, (str(raw_transaction_id), xero_transaction_id))
 
 
+CLIENT_TAG_PREFIX = "client:"
+
+
+def slugify(name: str) -> str:
+    """'Ewhurst Parish Council' -> 'ewhurst-parish-council'."""
+    return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+
+
+def load_client_options(access_token: str) -> tuple[str, dict[str, str]]:
+    """(tracking category name, {slug: option name}) for the client tracking category."""
+    name, options = get_tracking_options(access_token, settings.xero_client_tracking_category)
+    return name, {slugify(o): o for o in options}
+
+
+def resolve_client(client_tags: list[str] | None, options: dict[str, str]) -> tuple[str | None, str | None]:
+    """Map a txn's client:<slug> tags to a tracking option.
+
+    Returns (option_name, problem). problem is set when the txn should be held
+    back: more than one client tag, or a slug with no matching Xero option.
+    """
+    slugs = sorted({slugify(t[len(CLIENT_TAG_PREFIX):]) for t in (client_tags or [])})
+    if not slugs:
+        return None, None
+    if len(slugs) > 1:
+        return None, f"several client tags ({', '.join(slugs)})"
+    if slugs[0] not in options:
+        return None, f"no Xero option for client:{slugs[0]}"
+    return options[slugs[0]], None
+
+
 def _parse_xero_date(d: str) -> date:
     """Xero dates come as /Date(epoch-ms+0000)/."""
     m = re.search(r'/Date\((\d+)', d or "")
@@ -164,9 +197,9 @@ def match_existing(existing: list[dict], used: set[str], posted: date,
 
 
 def sync_to_xero(headless: bool = False, since: date | None = None, dry_run: bool = False) -> dict:
-    """Main sync entry point.
+    """Main sync entry point: push new transactions, then bring client tracking up to date.
 
-    Returns {"pushed": n, "skipped": n, "failed": n, "errors": [...]}.
+    Returns {"pushed": n, "skipped": n, "failed": n, "held": n, "tracked": n, "errors": [...]}.
     """
     access_token = authenticate(headless=headless)
 
@@ -181,134 +214,246 @@ def sync_to_xero(headless: bool = False, since: date | None = None, dry_run: boo
     if start and (since is None or since < start):
         since = start
 
+    client_category, client_options = load_client_options(access_token)
+    if not client_category:
+        print(f"  No '{settings.xero_client_tracking_category}' tracking category in Xero; "
+              "client tags will hold transactions back.")
+
     conn = psycopg2.connect(settings.dsn)
     try:
-        txns = fetch_unsynced_transactions(conn, since=since)
-        if not txns:
-            print("  No unsynced business transactions found.")
-            return {"pushed": 0, "skipped": 0, "failed": 0, "errors": []}
-
-        print(f"  Found {len(txns)} unsynced transactions" + (f" since {since}." if since else "."))
-        mappings = load_account_mappings(conn)
-
-        # Filter out zero-amount transactions (pre-auths, holds)
-        skipped_zero = [t for t in txns if float(t["amount"]) == 0]
-        txns = [t for t in txns if float(t["amount"]) != 0]
-        if skipped_zero:
-            print(f"  Skipped {len(skipped_zero)} zero-amount transactions (pre-auths).")
-            if not dry_run:
-                # Mark them as synced so they don't come back
-                for t in skipped_zero:
-                    record_sync(conn, t["id"], "skipped-zero-amount")
-                conn.commit()
-
-        if not txns:
-            print("  No non-zero transactions to push.")
-            return {"pushed": 0, "skipped": len(skipped_zero), "failed": 0, "errors": []}
-
-        # Dedup against what Xero already holds for this bank account:
-        # spend/receive money (bank feed reconciliations, earlier pushes) and
-        # invoice/bill payments. Bank-feed dates are settlement dates, so match
-        # on type + amount within a window of days, nearest date first.
-        print("  Fetching existing Xero entries for dedup...")
-        existing = find_existing_entries(access_token, bank_account_id)
-        print(f"  Found {len(existing)} existing entries in Xero.")
-        window = settings.xero_dedup_window_days
-        used: set[str] = set()
-
-        xero_txns = []
-        txn_map = {}  # index -> our transaction id
-        matched = 0
-
-        for txn in txns:
-            merchant = txn["merchant_name"] or txn["cleaned_merchant"] or txn["raw_merchant"] or "Unknown"
-            amount = float(txn["amount"])
-            txn_type = "SPEND" if amount < 0 else "RECEIVE"
-            account_code = resolve_account_code(txn["category_path"], mappings, txn_type)
-            description = txn["raw_memo"] or ""
-
-            xero_id = match_existing(existing, used, txn["posted_at"], txn_type, abs(amount), window)
-            if xero_id:
-                used.add(xero_id)
-                if not dry_run:
-                    record_sync(conn, txn["id"], f"matched-existing-{xero_id}")
-                matched += 1
-                continue
-
-            i = len(xero_txns)
-            xero_txn = build_bank_transaction(
-                txn_type=txn_type,
-                merchant=merchant,
-                bank_account_id=bank_account_id,
-                date=txn["posted_at"].isoformat(),
-                amount=abs(amount),
-                account_code=account_code,
-                reference=str(txn["id"]),
-                description=description,
-            )
-            xero_txns.append(xero_txn)
-            txn_map[i] = txn["id"]
-
-        if matched:
-            if not dry_run:
-                conn.commit()
-            print(f"  Dedup: {matched} transactions matched existing Xero entries (skipped).")
-
-        if not xero_txns:
-            print("  All transactions matched existing Xero entries. Nothing to push.")
-            return {"pushed": 0, "skipped": matched + len(skipped_zero), "failed": 0, "errors": []}
-
-        if dry_run:
-            print(f"\n  [DRY RUN] Would push {len(xero_txns)} transactions:")
-            for i, xt in enumerate(xero_txns):
-                print(f"    {xt['Date']}  {xt['Type']:7s}  {xt['LineItems'][0]['LineAmount']:>10.2f}  "
-                      f"{xt['Contact']['Name'][:30]:<30s}  → {xt['LineItems'][0]['AccountCode']}")
-            return {"pushed": 0, "skipped": len(xero_txns) + matched, "failed": 0, "errors": []}
-
-        # Push in batches
-        pushed = 0
-        failed = 0
-        errors = []
-
-        for batch_start in range(0, len(xero_txns), BATCH_SIZE):
-            batch = xero_txns[batch_start:batch_start + BATCH_SIZE]
-            batch_indices = list(range(batch_start, batch_start + len(batch)))
-
-            try:
-                result = create_bank_transactions(access_token, batch)
-                # Xero returns "BankTransactions" on success, "Elements" on 400
-                created = result.get("BankTransactions") or result.get("Elements") or []
-
-                for j, created_txn in enumerate(created):
-                    idx = batch_indices[j]
-                    if created_txn.get("HasValidationErrors") or created_txn.get("ValidationErrors"):
-                        errs = created_txn.get("ValidationErrors", [])
-                        msg = "; ".join(e.get("Message", "") for e in errs)
-                        merchant = txns[idx].get('merchant_name') or txns[idx].get('raw_merchant') or '?'
-                        errors.append(f"{txns[idx]['posted_at']} {merchant}: {msg}")
-                        failed += 1
-                    else:
-                        xero_id = created_txn.get("BankTransactionID", "unknown")
-                        record_sync(conn, txn_map[idx], xero_id)
-                        pushed += 1
-
-                conn.commit()
-                print(f"  Batch {batch_start // BATCH_SIZE + 1}: "
-                      f"{sum(1 for c in created if not c.get('HasValidationErrors'))}/{len(batch)} OK")
-
-            except Exception as e:
-                errors.append(f"  Batch {batch_start // BATCH_SIZE + 1} failed: {e}")
-                failed += len(batch)
-
-        if errors:
-            print("\n  Errors:")
-            for err in errors:
-                print(f"    {err}")
-
-        return {"pushed": pushed, "skipped": 0, "failed": failed, "errors": errors}
-
+        result = _push_unsynced(conn, access_token, bank_account_id, since, dry_run,
+                                client_category, client_options)
+        result.setdefault("held", 0)
+        result["tracked"] = 0
+        if client_category:
+            tracked, errs = apply_client_tracking(conn, access_token, bank_account_id,
+                                                  client_category, client_options, dry_run)
+            result["tracked"] = tracked
+            result["errors"] = result.get("errors", []) + errs
+        return result
     finally:
         conn.close()
+
+
+def apply_client_tracking(conn, access_token: str, bank_account_id: str,
+                          client_category: str, client_options: dict[str, str],
+                          dry_run: bool = False) -> tuple[int, list[str]]:
+    """Set the client tracking option on already-pushed Xero entries whose tag says so.
+
+    Covers transactions tagged after they were pushed, and tag changes. Only
+    entries we created (or matched to a Xero bank transaction) are touched;
+    entries with no client tag are left alone, so tracking set by hand in Xero stays.
+    """
+    cur = conn.cursor()
+    cur.execute("""
+        SELECT xsl.xero_transaction_id,
+               array_agg(tt.tag ORDER BY tt.tag) AS client_tags
+        FROM xero_sync_log xsl
+        JOIN transaction_tag tt ON tt.raw_transaction_id = xsl.raw_transaction_id
+        WHERE tt.tag ILIKE 'client:%%'
+          AND xsl.xero_transaction_id NOT LIKE 'skipped-%%'
+        GROUP BY xsl.xero_transaction_id
+    """)
+    wanted: dict[str, str] = {}
+    errors: list[str] = []
+    for xero_ref, tags in cur.fetchall():
+        xero_id = xero_ref.removeprefix("matched-existing-")
+        option, problem = resolve_client(tags, client_options)
+        if problem:
+            errors.append(f"tracking for {xero_id}: {problem}")
+        elif option:
+            wanted[xero_id] = option
+    if not wanted:
+        return 0, errors
+
+    updated = 0
+    for bt in get_bank_transactions(access_token, bank_account_id):
+        option = wanted.get(bt["BankTransactionID"])
+        if not option:
+            continue
+        lines = bt.get("LineItems", [])
+        current = {tr.get("Option") for li in lines for tr in li.get("Tracking", [])
+                   if tr.get("Name") == client_category}
+        if lines and current == {option}:
+            continue
+        if dry_run:
+            print(f"    [DRY RUN] would set {client_category}={option} on {bt['BankTransactionID']}")
+            updated += 1
+            continue
+        new_lines = []
+        for li in lines:
+            keep = [tr for tr in li.get("Tracking", []) if tr.get("Name") != client_category]
+            new_lines.append({
+                "LineItemID": li["LineItemID"],
+                "Description": li.get("Description", ""),
+                "AccountCode": li.get("AccountCode"),
+                "TaxType": li.get("TaxType", "NONE"),
+                "Quantity": li.get("Quantity", 1),
+                "UnitAmount": li.get("UnitAmount", li.get("LineAmount")),
+                "LineAmount": li.get("LineAmount"),
+                "Tracking": [{"Name": tr["Name"], "Option": tr["Option"]} for tr in keep]
+                            + [{"Name": client_category, "Option": option}],
+            })
+        resp = update_bank_transaction(access_token, {
+            "BankTransactionID": bt["BankTransactionID"],
+            "LineItems": new_lines,
+        })
+        body = resp.json() if resp.content else {}
+        el = (body.get("BankTransactions") or body.get("Elements") or [{}])[0]
+        if resp.ok and not el.get("ValidationErrors"):
+            updated += 1
+        else:
+            msg = "; ".join(e.get("Message", "") for e in el.get("ValidationErrors", [])) \
+                or body.get("Message") or resp.text[:200]
+            errors.append(f"tracking for {bt['BankTransactionID']}: {msg}")
+    if updated:
+        print(f"  Client tracking: {updated} Xero entr{'y' if updated == 1 else 'ies'} "
+              f"{'would be ' if dry_run else ''}updated.")
+    return updated, errors
+
+
+def _push_unsynced(conn, access_token: str, bank_account_id: str, since: date | None,
+                   dry_run: bool, client_category: str, client_options: dict[str, str]) -> dict:
+    """Push business transactions not yet in xero_sync_log."""
+    txns = fetch_unsynced_transactions(conn, since=since)
+    if not txns:
+        print("  No unsynced business transactions found.")
+        return {"pushed": 0, "skipped": 0, "failed": 0, "errors": []}
+
+    print(f"  Found {len(txns)} unsynced transactions" + (f" since {since}." if since else "."))
+    mappings = load_account_mappings(conn)
+
+    # Filter out zero-amount transactions (pre-auths, holds)
+    skipped_zero = [t for t in txns if float(t["amount"]) == 0]
+    txns = [t for t in txns if float(t["amount"]) != 0]
+    if skipped_zero:
+        print(f"  Skipped {len(skipped_zero)} zero-amount transactions (pre-auths).")
+        if not dry_run:
+            # Mark them as synced so they don't come back
+            for t in skipped_zero:
+                record_sync(conn, t["id"], "skipped-zero-amount")
+            conn.commit()
+
+    if not txns:
+        print("  No non-zero transactions to push.")
+        return {"pushed": 0, "skipped": len(skipped_zero), "failed": 0, "errors": []}
+
+    # Dedup against what Xero already holds for this bank account:
+    # spend/receive money (bank feed reconciliations, earlier pushes) and
+    # invoice/bill payments. Bank-feed dates are settlement dates, so match
+    # on type + amount within a window of days, nearest date first.
+    print("  Fetching existing Xero entries for dedup...")
+    existing = find_existing_entries(access_token, bank_account_id)
+    print(f"  Found {len(existing)} existing entries in Xero.")
+    window = settings.xero_dedup_window_days
+    used: set[str] = set()
+
+    xero_txns = []
+    txn_map = {}  # index in xero_txns -> our transaction row
+    matched = 0
+    held = 0
+
+    for txn in txns:
+        merchant = txn["merchant_name"] or txn["cleaned_merchant"] or txn["raw_merchant"] or "Unknown"
+        amount = float(txn["amount"])
+        txn_type = "SPEND" if amount < 0 else "RECEIVE"
+        account_code = resolve_account_code(txn["category_path"], mappings, txn_type)
+        description = txn["raw_memo"] or ""
+
+        xero_id = match_existing(existing, used, txn["posted_at"], txn_type, abs(amount), window)
+        if xero_id:
+            used.add(xero_id)
+            if not dry_run:
+                record_sync(conn, txn["id"], f"matched-existing-{xero_id}")
+            matched += 1
+            continue
+
+        client_option, problem = resolve_client(txn["client_tags"], client_options)
+        if problem:
+            # Leave unsynced so it goes once the tag or the Xero option is fixed
+            print(f"  Holding back {txn['posted_at']} {merchant} {amount:.2f}: {problem}")
+            held += 1
+            continue
+        tracking = ([{"Name": client_category, "Option": client_option}]
+                    if client_option else None)
+
+        i = len(xero_txns)
+        xero_txn = build_bank_transaction(
+            txn_type=txn_type,
+            merchant=merchant,
+            bank_account_id=bank_account_id,
+            date=txn["posted_at"].isoformat(),
+            amount=abs(amount),
+            account_code=account_code,
+            reference=str(txn["id"]),
+            description=description,
+            tracking=tracking,
+        )
+        xero_txns.append(xero_txn)
+        txn_map[i] = txn
+
+    if matched:
+        if not dry_run:
+            conn.commit()
+        print(f"  Dedup: {matched} transactions matched existing Xero entries (skipped).")
+
+    if not xero_txns:
+        print("  All transactions matched existing Xero entries. Nothing to push.")
+        return {"pushed": 0, "skipped": matched + len(skipped_zero), "failed": 0,
+                "held": held, "errors": []}
+
+    if dry_run:
+        print(f"\n  [DRY RUN] Would push {len(xero_txns)} transactions:")
+        for i, xt in enumerate(xero_txns):
+            li = xt['LineItems'][0]
+            client = "".join(f"  [{tr['Option']}]" for tr in li.get("Tracking", []))
+            print(f"    {xt['Date']}  {xt['Type']:7s}  {li['LineAmount']:>10.2f}  "
+                  f"{xt['Contact']['Name'][:30]:<30s}  → {li['AccountCode']}{client}")
+        return {"pushed": 0, "skipped": len(xero_txns) + matched, "failed": 0,
+                "held": held, "errors": []}
+
+    # Push in batches
+    pushed = 0
+    failed = 0
+    errors = []
+
+    for batch_start in range(0, len(xero_txns), BATCH_SIZE):
+        batch = xero_txns[batch_start:batch_start + BATCH_SIZE]
+        batch_indices = list(range(batch_start, batch_start + len(batch)))
+
+        try:
+            result = create_bank_transactions(access_token, batch)
+            # Xero returns "BankTransactions" on success, "Elements" on 400
+            created = result.get("BankTransactions") or result.get("Elements") or []
+
+            for j, created_txn in enumerate(created):
+                idx = batch_indices[j]
+                if created_txn.get("HasValidationErrors") or created_txn.get("ValidationErrors"):
+                    errs = created_txn.get("ValidationErrors", [])
+                    msg = "; ".join(e.get("Message", "") for e in errs)
+                    row = txn_map[idx]
+                    merchant = row.get('merchant_name') or row.get('raw_merchant') or '?'
+                    errors.append(f"{row['posted_at']} {merchant}: {msg}")
+                    failed += 1
+                else:
+                    xero_id = created_txn.get("BankTransactionID", "unknown")
+                    record_sync(conn, txn_map[idx]["id"], xero_id)
+                    pushed += 1
+
+            conn.commit()
+            print(f"  Batch {batch_start // BATCH_SIZE + 1}: "
+                  f"{sum(1 for c in created if not c.get('HasValidationErrors'))}/{len(batch)} OK")
+
+        except Exception as e:
+            errors.append(f"  Batch {batch_start // BATCH_SIZE + 1} failed: {e}")
+            failed += len(batch)
+
+    if errors:
+        print("\n  Errors:")
+        for err in errors:
+            print(f"    {err}")
+
+    return {"pushed": pushed, "skipped": 0, "failed": failed, "held": held, "errors": errors}
 
 
 def main():
@@ -323,7 +468,10 @@ def main():
     print("=== Xero Sync ===\n")
     try:
         result = sync_to_xero(headless=args.headless, since=since, dry_run=args.dry_run)
-        print(f"\nResult: pushed={result['pushed']}, failed={result['failed']}")
+        print(f"\nResult: pushed={result['pushed']}, failed={result['failed']}, "
+              f"held={result.get('held', 0)}, tracking updated={result.get('tracked', 0)}")
+        for err in result.get("errors", []):
+            print(f"  {err}")
     except AuthRequiredError as e:
         print(f"\nAuth required: {e}")
         sys.exit(1)

@@ -49,6 +49,8 @@ class Settings(BaseAppSettings):
     xero_sync_start_date: str = "2026-03-01"
     # Days either side for matching against entries already in Xero
     xero_dedup_window_days: int = 5
+    # Tracking category set from "client:<slug>" transaction tags
+    xero_client_tracking_category: str = "Client"
 
     # PayPal
     paypal_client_id: str = ""

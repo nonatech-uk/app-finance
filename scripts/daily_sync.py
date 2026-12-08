@@ -374,7 +374,10 @@ def main():
         from scripts.xero_sync import sync_to_xero
         from src.ingestion.xero import AuthRequiredError as XeroAuthRequired
         result = sync_to_xero(headless=True)
-        print(f"  Result: {result['pushed']} pushed, {result['failed']} failed")
+        print(f"  Result: {result['pushed']} pushed, {result['failed']} failed, "
+              f"{result.get('held', 0)} held back, {result.get('tracked', 0)} client tracking updates")
+        for err in result.get("errors", []):
+            print(f"    {err}")
     except XeroAuthRequired:
         print("  Xero token expired — manual re-auth needed (python scripts/xero_setup.py)")
     except Exception as e:
