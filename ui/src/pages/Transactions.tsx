@@ -52,6 +52,12 @@ export default function Transactions() {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
   const [selectMode, setSelectMode] = useState(false)
   const [uncategorised, setUncategorised] = useState(false)
+  // £0 rows (card checks, pre-auths) hidden unless the user opts in; remembered per browser
+  const [showZero, setShowZeroRaw] = useState(() => localStorage.getItem('finance-show-zero') === '1')
+  const setShowZero = (v: boolean) => {
+    setShowZeroRaw(v)
+    localStorage.setItem('finance-show-zero', v ? '1' : '0')
+  }
   const [sortBy, setSortBy] = useState('posted_at')
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc')
 
@@ -95,10 +101,11 @@ export default function Transactions() {
     amount_max: amountMax ? Number(amountMax) : undefined,
     tag_pattern: debouncedTagFilter || undefined,
     uncategorised: uncategorised || undefined,
+    hide_zero: showZero ? undefined : true,
     sort_by: sortBy,
     sort_dir: sortDir,
     scope,
-  }), [debouncedSearch, filterInstitution, filterAccountRef, currency, dateFrom, dateTo, amountMin, amountMax, debouncedTagFilter, uncategorised, sortBy, sortDir, scope])
+  }), [debouncedSearch, filterInstitution, filterAccountRef, currency, dateFrom, dateTo, amountMin, amountMax, debouncedTagFilter, uncategorised, showZero, sortBy, sortDir, scope])
 
   const { data, isLoading, fetchNextPage, hasNextPage, isFetchingNextPage } = useTransactions(filters)
   const { data: detail, isLoading: detailLoading } = useTransaction(selectedId)
@@ -248,6 +255,15 @@ export default function Transactions() {
               className="accent-accent"
             />
             Uncategorised
+          </label>
+          <label className="inline-flex items-center gap-1.5 text-sm text-text-secondary cursor-pointer select-none" title="Show zero-amount card checks and pre-authorisations">
+            <input
+              type="checkbox"
+              checked={showZero}
+              onChange={e => setShowZero(e.target.checked)}
+              className="accent-accent"
+            />
+            Show £0
           </label>
           <button onClick={clearFilters} className="text-text-secondary hover:text-text-primary text-sm px-2">Clear</button>
           {!selectMode ? (

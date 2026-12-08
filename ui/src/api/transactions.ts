@@ -20,6 +20,7 @@ export interface TransactionFilters {
   tag?: string
   tag_pattern?: string
   uncategorised?: boolean
+  hide_zero?: boolean
   scope?: string
 }
 

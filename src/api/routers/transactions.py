@@ -56,6 +56,7 @@ def list_transactions(
     tag: str | None = Query(None, description="Filter by exact tag"),
     tag_pattern: str | None = Query(None, description="Filter by tag regex (case-insensitive)"),
     uncategorised: bool = Query(False, description="Show only uncategorised transactions"),
+    hide_zero: bool = Query(False, description="Exclude zero-amount transactions (card checks, pre-auths)"),
     scope: str | None = Query("personal", description="Scope filter (personal/business/all)"),
     conn=Depends(get_conn),
     user: CurrentUser = Depends(get_current_user),
@@ -150,6 +151,8 @@ def list_transactions(
         conditions.append(
             "COALESCE(tcat.full_path, cat.full_path) IS NULL"
         )
+    if hide_zero:
+        conditions.append("rt.amount <> 0")
 
     # Always exclude archived accounts; scope filtered by user permissions
     conditions.append("(a.is_archived IS NOT TRUE)")

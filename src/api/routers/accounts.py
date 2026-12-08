@@ -266,6 +266,7 @@ def get_account_detail(
         LEFT JOIN transaction_category_override tco ON tco.raw_transaction_id = rt.id
         LEFT JOIN category tcat ON tcat.full_path = tco.category_path
         WHERE rt.institution = %s AND rt.account_ref = %s
+          AND rt.amount <> 0
         ORDER BY rt.posted_at DESC, rt.id DESC
         LIMIT %s
     """, (institution, account_ref, limit))
