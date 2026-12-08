@@ -267,6 +267,7 @@ def apply_client_tracking(conn, access_token: str, bank_account_id: str,
         return 0, errors
 
     updated = 0
+    manual: list[str] = []
     for bt in get_bank_transactions(access_token, bank_account_id):
         option = wanted.get(bt["BankTransactionID"])
         if not option:
@@ -275,6 +276,11 @@ def apply_client_tracking(conn, access_token: str, bank_account_id: str,
         current = {tr.get("Option") for li in lines for tr in li.get("Tracking", [])
                    if tr.get("Name") == client_category}
         if lines and current == {option}:
+            continue
+        if bt.get("IsReconciled"):
+            # Xero's API refuses edits to reconciled bank transactions; the UI allows it
+            manual.append(f"{_parse_xero_date(bt.get('Date', ''))} "
+                          f"{(bt.get('Contact') or {}).get('Name', '?')} {bt.get('Total')} -> {option}")
             continue
         if dry_run:
             print(f"    [DRY RUN] would set {client_category}={option} on {bt['BankTransactionID']}")
@@ -306,6 +312,11 @@ def apply_client_tracking(conn, access_token: str, bank_account_id: str,
             msg = "; ".join(e.get("Message", "") for e in el.get("ValidationErrors", [])) \
                 or body.get("Message") or resp.text[:200]
             errors.append(f"tracking for {bt['BankTransactionID']}: {msg}")
+    if manual:
+        print(f"  Client tracking: {len(manual)} reconciled Xero entr{'y' if len(manual) == 1 else 'ies'} "
+              "need the Client set by hand in Xero (API can't edit reconciled entries):")
+        for m in manual:
+            print(f"    {m}")
     if updated:
         print(f"  Client tracking: {updated} Xero entr{'y' if updated == 1 else 'ies'} "
               f"{'would be ' if dry_run else ''}updated.")
