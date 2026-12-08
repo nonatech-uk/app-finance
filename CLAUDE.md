@@ -129,7 +129,9 @@ Container running on `192.168.128.9`. Syncs Monzo + Wise transactions daily at 3
 
 ### Key Design Decisions
 - Monzo auth uses `headless=True` for daily sync — only attempts token refresh. Raises `AuthRequiredError` if interactive flow needed.
-- Re-auth available at `https://finance.mees.st/` from any LAN device.
+- Re-auth server on port 9876. Only `/oauth/callback` is exposed publicly via Traefik (auth-free) so Monzo can post the code back; the rest (`/`, `/auth/monzo`, `/auth/status`) is host-port-only, and the NAS firewall blocks 9876 from the LAN. To re-auth: on the NAS run `curl -s -o /dev/null -w "%{redirect_url}\n" http://127.0.0.1:9876/auth/monzo`, open the printed auth.monzo.com URL, click the emailed link (callback returns via `finance.mees.st/oauth/callback`), then approve in the Monzo app. Starting another flow overwrites the pending state ("OAuth state mismatch"). Alternatively tunnel: `ssh -L 9876:localhost:9876 root@192.168.128.9` and open `http://localhost:9876/`.
+- Monzo SCA consent lapses ~every 90 days: token refresh still succeeds but `/accounts` returns 403 until re-auth + in-app approval.
+- Xero: credentials in `.env`, token in `/zfs/Apps/AppData/finance/xero_tokens.json` (mounted, `XERO_TOKEN_FILE`). Re-auth: run `authenticate(headless=False)` from `src/ingestion/xero.py` inside the container (listens on 127.0.0.1:9877), open the printed URL, then replay the failed `localhost:9877/oauth/callback?...` URL with curl on the NAS within ~5 min. Xero's API cannot edit reconciled bank transactions.
 - `MONZO_TOKEN_FILE` env var controls token file location (default: `tokens.json`).
 - `MONZO_REDIRECT_URI` env var overrides redirect URI for container (set to `https://finance.mees.st/oauth/callback`).
 - Per-source healthcheck URLs via `HEALTHCHECK_MONZO_URL` and `HEALTHCHECK_WISE_URL` env vars.
