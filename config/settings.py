@@ -43,7 +43,12 @@ class Settings(BaseAppSettings):
     xero_token_file: str = "xero_tokens.json"
     xero_tenant_id: str = ""
     xero_bank_account_id: str = ""
-    xero_default_account_code: str = "400"
+    xero_default_account_code: str = "463"  # unmapped spend
+    xero_default_receive_code: str = "200"  # unmapped receipts
+    # Ignore business txns before this date (earlier ones were reconciled in Xero by hand)
+    xero_sync_start_date: str = "2026-03-01"
+    # Days either side for matching against entries already in Xero
+    xero_dedup_window_days: int = 5
 
     # PayPal
     paypal_client_id: str = ""

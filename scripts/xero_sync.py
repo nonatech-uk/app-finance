@@ -14,7 +14,8 @@ Usage:
 
 import argparse
 import sys
-from datetime import date
+from datetime import date, datetime, timezone
+import re
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -24,7 +25,7 @@ import psycopg2
 from config.settings import settings
 from src.ingestion.xero import (
     authenticate, build_bank_transaction, create_bank_transactions,
-    get_bank_transactions, AuthRequiredError,
+    get_bank_transactions, get_payments, AuthRequiredError,
 )
 
 BATCH_SIZE = 50
@@ -68,6 +69,9 @@ def fetch_unsynced_transactions(conn, since: date | None = None) -> list[dict]:
         WHERE a.scope = 'business'
           AND a.is_archived IS NOT TRUE
           AND xsl.id IS NULL
+          -- Monzo pot moves are internal to the account, not bank activity
+          AND (rt.raw_data->'metadata'->>'pot_id') IS NULL
+          AND COALESCE(rt.raw_data->>'scheme', '') NOT LIKE '%%\\_pot'
           {since_clause}
         ORDER BY rt.posted_at, rt.id
     """, params)
@@ -83,11 +87,12 @@ def load_account_mappings(conn) -> dict[str, str]:
     return {row[0]: row[1] for row in cur.fetchall()}
 
 
-def resolve_account_code(category_path: str | None, mappings: dict[str, str]) -> str:
+def resolve_account_code(category_path: str | None, mappings: dict[str, str],
+                         txn_type: str = "SPEND") -> str:
     """Find the best matching Xero account code for a category path.
 
     Tries exact match first, then walks up the hierarchy.
-    Falls back to the configured default account code.
+    Falls back to the configured default code for spend or receive.
     """
     if category_path and category_path in mappings:
         return mappings[category_path]
@@ -100,6 +105,8 @@ def resolve_account_code(category_path: str | None, mappings: dict[str, str]) ->
             if parent in mappings:
                 return mappings[parent]
 
+    if txn_type == "RECEIVE":
+        return settings.xero_default_receive_code
     return settings.xero_default_account_code
 
 
@@ -111,6 +118,49 @@ def record_sync(conn, raw_transaction_id: str, xero_transaction_id: str):
         VALUES (%s, %s)
         ON CONFLICT (raw_transaction_id) DO NOTHING
     """, (str(raw_transaction_id), xero_transaction_id))
+
+
+def _parse_xero_date(d: str) -> date:
+    """Xero dates come as /Date(epoch-ms+0000)/."""
+    m = re.search(r'/Date\((\d+)', d or "")
+    if m:
+        return datetime.fromtimestamp(int(m.group(1)) / 1000, tz=timezone.utc).date()
+    return date.fromisoformat((d or "")[:10])
+
+
+def find_existing_entries(access_token: str, bank_account_id: str) -> list[dict]:
+    """Everything already in Xero for this bank account, as {id, date, type, amount}."""
+    entries = []
+    for bt in get_bank_transactions(access_token, bank_account_id):
+        entries.append({
+            "id": bt["BankTransactionID"],
+            "date": _parse_xero_date(bt.get("Date", "")),
+            "type": "RECEIVE" if bt.get("Type", "").startswith("RECEIVE") else "SPEND",
+            "amount": round(abs(float(bt.get("Total", 0))), 2),
+        })
+    for p in get_payments(access_token, bank_account_id):
+        receive = p.get("PaymentType", "").startswith("ACCREC")
+        entries.append({
+            "id": p["PaymentID"],
+            "date": _parse_xero_date(p.get("Date", "")),
+            "type": "RECEIVE" if receive else "SPEND",
+            "amount": round(abs(float(p.get("Amount", 0))), 2),
+        })
+    return entries
+
+
+def match_existing(existing: list[dict], used: set[str], posted: date,
+                   txn_type: str, amount: float, window: int) -> str | None:
+    """Nearest-dated unused Xero entry with the same type and amount within +/- window days."""
+    amount = round(amount, 2)
+    best, best_gap = None, None
+    for e in existing:
+        if e["id"] in used or e["type"] != txn_type or e["amount"] != amount:
+            continue
+        gap = abs((e["date"] - posted).days)
+        if gap <= window and (best_gap is None or gap < best_gap):
+            best, best_gap = e["id"], gap
+    return best
 
 
 def sync_to_xero(headless: bool = False, since: date | None = None, dry_run: bool = False) -> dict:
@@ -126,6 +176,11 @@ def sync_to_xero(headless: bool = False, since: date | None = None, dry_run: boo
             "XERO_BANK_ACCOUNT_ID not configured. Run: python scripts/xero_setup.py"
         )
 
+    # Never look before the configured start date (older txns were reconciled by hand)
+    start = date.fromisoformat(settings.xero_sync_start_date) if settings.xero_sync_start_date else None
+    if start and (since is None or since < start):
+        since = start
+
     conn = psycopg2.connect(settings.dsn)
     try:
         txns = fetch_unsynced_transactions(conn, since=since)
@@ -133,7 +188,7 @@ def sync_to_xero(headless: bool = False, since: date | None = None, dry_run: boo
             print("  No unsynced business transactions found.")
             return {"pushed": 0, "skipped": 0, "failed": 0, "errors": []}
 
-        print(f"  Found {len(txns)} unsynced transactions.")
+        print(f"  Found {len(txns)} unsynced transactions" + (f" since {since}." if since else "."))
         mappings = load_account_mappings(conn)
 
         # Filter out zero-amount transactions (pre-auths, holds)
@@ -141,64 +196,42 @@ def sync_to_xero(headless: bool = False, since: date | None = None, dry_run: boo
         txns = [t for t in txns if float(t["amount"]) != 0]
         if skipped_zero:
             print(f"  Skipped {len(skipped_zero)} zero-amount transactions (pre-auths).")
-            # Mark them as synced so they don't come back
-            for t in skipped_zero:
-                record_sync(conn, t["id"], "skipped-zero-amount")
-            conn.commit()
+            if not dry_run:
+                # Mark them as synced so they don't come back
+                for t in skipped_zero:
+                    record_sync(conn, t["id"], "skipped-zero-amount")
+                conn.commit()
 
         if not txns:
             print("  No non-zero transactions to push.")
             return {"pushed": 0, "skipped": len(skipped_zero), "failed": 0, "errors": []}
 
-        # Dedup: fetch existing Xero transactions and build lookup
-        # so we don't re-push transactions already present (e.g. from bank feed)
-        print("  Fetching existing Xero transactions for dedup...")
-        existing = get_bank_transactions(access_token, bank_account_id)
-        print(f"  Found {len(existing)} existing transactions in Xero.")
+        # Dedup against what Xero already holds for this bank account:
+        # spend/receive money (bank feed reconciliations, earlier pushes) and
+        # invoice/bill payments. Bank-feed dates are settlement dates, so match
+        # on type + amount within a window of days, nearest date first.
+        print("  Fetching existing Xero entries for dedup...")
+        existing = find_existing_entries(access_token, bank_account_id)
+        print(f"  Found {len(existing)} existing entries in Xero.")
+        window = settings.xero_dedup_window_days
+        used: set[str] = set()
 
-        # Build lookup: (date_str, type, amount_str) -> list of xero IDs
-        # Xero dates come as /Date(epoch)/ — parse to YYYY-MM-DD
-        from datetime import datetime as _dt, timezone as _tz
-        import re as _re
-
-        def _parse_xero_date(d: str) -> str:
-            m = _re.search(r'/Date\((\d+)', d)
-            if m:
-                return _dt.fromtimestamp(int(m.group(1)) / 1000, tz=_tz.utc).strftime('%Y-%m-%d')
-            return d[:10]
-
-        existing_lookup: dict[tuple, list[str]] = {}
-        for xt in existing:
-            key = (
-                _parse_xero_date(xt.get("Date", "")),
-                xt.get("Type", ""),
-                f"{float(xt.get('Total', 0)):.2f}",
-            )
-            existing_lookup.setdefault(key, []).append(xt["BankTransactionID"])
-
-        # Build Xero transactions, dedup against existing
         xero_txns = []
         txn_map = {}  # index -> our transaction id
         matched = 0
-        dedup_used: dict[tuple, int] = {}  # track how many times we've matched each key
 
         for txn in txns:
             merchant = txn["merchant_name"] or txn["cleaned_merchant"] or txn["raw_merchant"] or "Unknown"
             amount = float(txn["amount"])
             txn_type = "SPEND" if amount < 0 else "RECEIVE"
-            account_code = resolve_account_code(txn["category_path"], mappings)
+            account_code = resolve_account_code(txn["category_path"], mappings, txn_type)
             description = txn["raw_memo"] or ""
 
-            # Check if this transaction already exists in Xero
-            dedup_key = (txn["posted_at"].strftime('%Y-%m-%d'), txn_type, f"{abs(amount):.2f}")
-            xero_ids = existing_lookup.get(dedup_key, [])
-            used_count = dedup_used.get(dedup_key, 0)
-
-            if used_count < len(xero_ids):
-                # Match found — record in sync log, don't push
-                xero_id = xero_ids[used_count]
-                dedup_used[dedup_key] = used_count + 1
-                record_sync(conn, txn["id"], f"matched-existing-{xero_id}")
+            xero_id = match_existing(existing, used, txn["posted_at"], txn_type, abs(amount), window)
+            if xero_id:
+                used.add(xero_id)
+                if not dry_run:
+                    record_sync(conn, txn["id"], f"matched-existing-{xero_id}")
                 matched += 1
                 continue
 
@@ -217,7 +250,8 @@ def sync_to_xero(headless: bool = False, since: date | None = None, dry_run: boo
             txn_map[i] = txn["id"]
 
         if matched:
-            conn.commit()
+            if not dry_run:
+                conn.commit()
             print(f"  Dedup: {matched} transactions matched existing Xero entries (skipped).")
 
         if not xero_txns:

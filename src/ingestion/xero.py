@@ -332,6 +332,24 @@ def get_bank_transactions(access_token: str, bank_account_id: str | None = None)
     return all_txns
 
 
+def get_payments(access_token: str, bank_account_id: str | None = None) -> list[dict]:
+    """Fetch non-deleted invoice/bill payments, optionally only those into one bank account."""
+    all_payments = []
+    page = 1
+    while True:
+        resp = _api_get(f"{XERO_API_BASE}/Payments", access_token,
+                        params={"page": page, "where": 'Status!="DELETED"'})
+        batch = resp.json().get("Payments", [])
+        if not batch:
+            break
+        all_payments.extend(batch)
+        page += 1
+    if bank_account_id:
+        all_payments = [p for p in all_payments
+                        if (p.get("Account") or {}).get("AccountID") == bank_account_id]
+    return all_payments
+
+
 def delete_bank_transactions(access_token: str, xero_transaction_ids: list[str]) -> dict:
     """Delete bank transactions in Xero by setting Status to DELETED (batch, up to 50)."""
     txns = [{"BankTransactionID": tid, "Status": "DELETED"} for tid in xero_transaction_ids]
