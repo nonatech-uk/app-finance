@@ -244,6 +244,13 @@ def import_receipt_metadata(
     """
     cur = conn.cursor()
 
+    from src.receipts.filters import non_receipt_reason
+    not_receipt = non_receipt_reason(body.original_filename)
+    note = body.note
+    if not_receipt:
+        note = f"{note}\n" if note else ""
+        note += f"Not a receipt: {not_receipt}"
+
     # Determine file details
     mime_type = body.mime_type or "application/octet-stream"
     file_bytes = None
@@ -264,13 +271,13 @@ def import_receipt_metadata(
         RETURNING id
     """, (
         body.original_filename, mime_type, file_size, "metadata_only",
-        body.source, body.note,
+        body.source, note,
         "imported", json.dumps(body.ocr_data) if body.ocr_data else None,
         str(body.extracted_date) if body.extracted_date else None,
         str(body.extracted_amount) if body.extracted_amount else None,
         body.extracted_currency,
         body.extracted_merchant,
-        "pending_match",
+        "not_receipt" if not_receipt else "pending_match",
     ))
     receipt_id = cur.fetchone()[0]
 
@@ -293,6 +300,10 @@ def import_receipt_metadata(
         """, (rel_path, thumb_rel, str(receipt_id)))
 
     conn.commit()
+
+    if not_receipt:
+        log.info("Imported %s as not_receipt (%s)", receipt_id, not_receipt)
+        return _load_receipt_detail(cur, receipt_id, conn)
 
     # Attempt auto-match
     try:

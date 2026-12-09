@@ -21,6 +21,7 @@ const STATUS_LABELS: Record<string, string> = {
   auto_matched: 'Auto Matched',
   manually_matched: 'Matched',
   unmatched: 'Unmatched',
+  not_receipt: 'Not a Receipt',
 }
 
 const STATUS_COLOURS: Record<string, string> = {
@@ -29,6 +30,7 @@ const STATUS_COLOURS: Record<string, string> = {
   auto_matched: 'bg-income/15 text-income',
   manually_matched: 'bg-income/15 text-income',
   unmatched: 'bg-expense/15 text-expense',
+  not_receipt: 'bg-bg-hover text-text-secondary',
 }
 
 const FILTER_OPTIONS = [
@@ -37,6 +39,7 @@ const FILTER_OPTIONS = [
   { value: 'auto_matched', label: 'Auto Matched' },
   { value: 'manually_matched', label: 'Matched' },
   { value: 'unmatched', label: 'Unmatched' },
+  { value: 'not_receipt', label: 'Not a Receipt' },
 ]
 
 function formatBytes(bytes: number): string {
